@@ -22,7 +22,10 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "audio_io.h"
+#include "cs43l22.h"
+#include "usbd_audio.h"
+#include <math.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -44,20 +47,74 @@
 I2C_HandleTypeDef hi2c1;
 
 I2S_HandleTypeDef hi2s3;
+DMA_HandleTypeDef hdma_spi3_tx;
 
 SPI_HandleTypeDef hspi1;
 
 /* USER CODE BEGIN PV */
+
+// Audio format
+#define AUDIO_FS_HZ            48000u
+#define AUDIO_NUM_CHANNELS     2u               // stero audio
+#define AUDIO_BYTES_PER_SAMPLE 2u               // 16-bit
+#define AUDIO_PACKET_BYTES     (AUDIO_FS_HZ/1000u * AUDIO_NUM_CHANNELS * AUDIO_BYTES_PER_SAMPLE) // 192
+
+// lock-free single producer/consumer
+#define USB_FIFO_PACKETS       16u              // 16 ms of audio
+#define USB_FIFO_BYTES         (AUDIO_PACKET_BYTES * USB_FIFO_PACKETS) // 192 * 16
+static uint8_t  usb_fifo[USB_FIFO_BYTES];
+static volatile uint32_t usb_wr = 0;            // write index
+static volatile uint32_t usb_rd = 0;            // read index
+
+
+
+static inline uint32_t fifo_count_bytes(void) {
+  uint32_t used_bytes = 0;
+
+  /*get the current write index*/
+  uint32_t write_index = usb_wr;
+
+  /*get current read index*/
+  uint32_t read_index = usb_rd;
+
+  if(write_index >= read_index){
+
+    /*no wrap around */
+    used_bytes = write_index - read_index;
+  }
+  else{
+
+    /* wrap around */
+    used_bytes = USB_FIFO_BYTES - (read_index - write_index);
+  }
+  return used_bytes;
+}  
+
+static inline uint32_t fifo_free_bytes(void)  { 
+  return USB_FIFO_BYTES - fifo_count_bytes(); 
+}
+
+// I2S ping-pong buffer
+// 8ms of audio and half will be transmitted at a time
+#define I2S_HALF_MS            4u
+#define I2S_HALF_BYTES         (AUDIO_PACKET_BYTES * I2S_HALF_MS)     // 192 * 4 = 768 bytes
+#define I2S_BUF_BYTES          (I2S_HALF_BYTES * 2u)                  // 1536 bytes total
+
+static __attribute__((aligned(4))) uint8_t i2s_buf[I2S_BUF_BYTES];    // DMA source 
 
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_I2S3_Init(void);
 static void MX_SPI1_Init(void);
 /* USER CODE BEGIN PFP */
+
+void     fifo_write_bytes(const uint8_t *src, uint32_t nbytes);
+static uint32_t fifo_read_bytes(uint8_t *dst, uint32_t nbytes);
 
 /* USER CODE END PFP */
 
@@ -95,11 +152,23 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_I2C1_Init();
   MX_I2S3_Init();
   MX_SPI1_Init();
   MX_USB_DEVICE_Init();
-  /* USER CODE BEGIN 2 */
+  /* USER CODE BEGIN 2 */ 
+
+ // codec
+cs43l22_Init(CS43L22_I2C_ADDR, OUTPUT_DEVICE_HEADPHONE, 70 /*volume*/, AUDIO_FS_HZ);
+cs43l22_Play(CS43L22_I2C_ADDR, (uint16_t*)i2s_buf, (uint16_t)(I2S_BUF_BYTES/2)); 
+
+// Start with silence
+memset(i2s_buf, 0, sizeof(i2s_buf));
+
+/*start DMA*/
+HAL_I2S_Transmit_DMA(&hi2s3, (uint16_t*)i2s_buf, I2S_BUF_BYTES/2 /* in 16-bit samples */);
+
 
   /* USER CODE END 2 */
 
@@ -213,7 +282,7 @@ static void MX_I2S3_Init(void)
   hi2s3.Init.Standard = I2S_STANDARD_PHILIPS;
   hi2s3.Init.DataFormat = I2S_DATAFORMAT_16B;
   hi2s3.Init.MCLKOutput = I2S_MCLKOUTPUT_ENABLE;
-  hi2s3.Init.AudioFreq = I2S_AUDIOFREQ_96K;
+  hi2s3.Init.AudioFreq = I2S_AUDIOFREQ_48K;
   hi2s3.Init.CPOL = I2S_CPOL_LOW;
   hi2s3.Init.ClockSource = I2S_CLOCK_PLL;
   hi2s3.Init.FullDuplexMode = I2S_FULLDUPLEXMODE_DISABLE;
@@ -262,6 +331,22 @@ static void MX_SPI1_Init(void)
   /* USER CODE BEGIN SPI1_Init 2 */
 
   /* USER CODE END SPI1_Init 2 */
+
+}
+
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA1_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA1_Stream5_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Stream5_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Stream5_IRQn);
 
 }
 
@@ -364,6 +449,116 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+
+static void refill_half(uint32_t offset_bytes /* 0 or I2S_HALF_BYTES */)
+{
+    /*assign */
+    uint8_t *dst = &i2s_buf[offset_bytes];
+    uint32_t need = I2S_HALF_BYTES;
+
+    /* First try to take everything available*/
+    uint32_t got = fifo_read_bytes(dst, need);
+    if (got < need) {
+        /*Pad the rest with silence*/
+        memset(dst + got, 0, need - got);
+    }
+}
+
+void fifo_write_bytes(const uint8_t *src, uint32_t nbytes)
+{
+    /*make sure we have enogh space to hold the incoming 192 bytes(nbytes)*/
+    if (fifo_free_bytes() < nbytes) {
+        return;
+    }
+
+    /* gets the current write index*/
+    uint32_t write_index = usb_wr;
+
+    /* used to measure how many bytes left before the usb buffer is full*/
+    uint32_t remaining_bytes = USB_FIFO_BYTES - write_index;
+
+    /*check if we have enough space in the usb buffer to hold the incoming data */
+    if (nbytes <= remaining_bytes) {
+
+      /*copy the data(src) into our usb buffer*/
+      memcpy(&usb_fifo[write_index], src, nbytes);
+
+      /*increase our write index by 192 bytes*/
+      write_index += nbytes;
+
+      /*if the write index is full, then wrap around*/
+      if (write_index == USB_FIFO_BYTES){
+        write_index = 0;
+      } 
+    } else {
+      /*if we don't have enough space, we fill until usb buffer is full and 
+      place the rest of the bytes after wrapping around*/
+      memcpy(&usb_fifo[write_index], src, remaining_bytes);
+      memcpy(&usb_fifo[0], src + remaining_bytes , nbytes - remaining_bytes);
+
+      /*set our write index*/
+      write_index = nbytes - remaining_bytes;
+    }
+
+    /*update the next write index*/
+    usb_wr = write_index;  
+}
+
+static uint32_t fifo_read_bytes(uint8_t *dst, uint32_t byte_size)
+{
+  /*gets the number of available bytes to read*/
+  uint32_t avail = fifo_count_bytes();
+
+  if (avail == 0) {
+    return 0;
+  }
+
+  if (byte_size > avail) {
+    byte_size = avail;
+  }
+
+  /*get the curret read pointer*/
+  uint32_t read_index = usb_rd;
+
+  /*calculate how many bytes are left before the usb buffer is full*/
+  uint32_t tail = USB_FIFO_BYTES - read_index;
+
+  if (byte_size <= tail) {
+   
+    /*copy data - no wrap around*/
+    memcpy(dst, &usb_fifo[read_index], byte_size);
+
+    /*update the new index pointer*/
+    read_index += byte_size;
+
+    /*when full, wrap around*/
+    if (read_index == USB_FIFO_BYTES) {
+      read_index = 0;
+    }
+  } else {
+    memcpy(dst, &usb_fifo[read_index], tail);
+    memcpy(dst + tail, &usb_fifo[0], byte_size - tail);
+    read_index = byte_size - tail;
+  }
+  usb_rd = read_index;
+  return byte_size;
+}
+
+void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s)
+{
+    if (hi2s == &hi2s3) {
+        refill_half(0);
+    }
+}
+
+void HAL_I2S_TxCpltCallback(I2S_HandleTypeDef *hi2s)
+{
+    if (hi2s == &hi2s3) {
+        refill_half(I2S_HALF_BYTES);
+    }
+}
+
 
 /* USER CODE END 4 */
 

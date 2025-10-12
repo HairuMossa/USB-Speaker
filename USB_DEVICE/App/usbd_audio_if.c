@@ -186,14 +186,13 @@ static int8_t AUDIO_AudioCmd_FS(uint8_t* pbuf, uint32_t size, uint8_t cmd)
   switch(cmd)
   {
     case AUDIO_CMD_START:
+    	HAL_GPIO_WritePin(LD6_GPIO_Port, LD6_Pin, GPIO_PIN_SET);
     break;
 
     case AUDIO_CMD_PLAY:
     break;
   }
-  UNUSED(pbuf);
-  UNUSED(size);
-  UNUSED(cmd);
+  
   return (USBD_OK);
   /* USER CODE END 2 */
 }
@@ -232,9 +231,8 @@ static int8_t AUDIO_MuteCtl_FS(uint8_t cmd)
 static int8_t AUDIO_PeriodicTC_FS(uint8_t *pbuf, uint32_t size, uint8_t cmd)
 {
   /* USER CODE BEGIN 5 */
-  UNUSED(pbuf);
-  UNUSED(size);
-  UNUSED(cmd);
+  fifo_write_bytes(pbuf, size);
+  HAL_GPIO_WritePin(LD6_GPIO_Port, LD6_Pin, GPIO_PIN_SET);
   return (USBD_OK);
   /* USER CODE END 5 */
 }

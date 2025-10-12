@@ -77,7 +77,7 @@ typedef struct
   int32_t (*SetProtocol)(void *, uint32_t);
   int32_t (*GetProtocol)(void *, uint32_t *);
   int32_t (*Reset)(void *);
-} AUDIO_Drv_t;
+} AUDIO_DrvTypeDef;
 /**
   * @}
   */

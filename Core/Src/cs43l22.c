@@ -18,6 +18,7 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "cs43l22.h"
+#include "audio_io.h"
 
 /** @addtogroup BSP
   * @{
@@ -66,7 +67,7 @@
   * @{
   */
 
-/* Audio codec driver structure initialization */  
+/* Audio codec driver structure initialization */
 AUDIO_DrvTypeDef cs43l22_drv = 
 {
   cs43l22_Init,
