@@ -2,6 +2,8 @@
 
 Short demo that turns the **STM32F407 Discovery (MB997D)** into a **USB Audio Class 1.0 Speaker**.
 Audio (48 kHz, 16-bit stereo) arrives over USB FS and streams via **I2S3 + DMA** to the **CS43L22** DAC. Control via **I2C1**.
+<img width="1903" height="897" alt="image" src="https://github.com/user-attachments/assets/e67bd16a-aeb5-41f4-8dcc-2823a2418066" />
+
 
 ## Features
 
